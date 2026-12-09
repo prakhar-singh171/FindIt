@@ -1,15 +1,19 @@
 
 const mongoose = require("mongoose");
+
 const Claim = require("../models/Claim");
 const Item = require("../models/Item");
+const Notification = require("../models/Notification");
 
 // @route POST /api/claims/:itemId
-// Submit a claim for a found item
+// @desc Submit a claim for a found item
+// @access Private
 const createClaim = async (req, res) => {
   try {
     const { message, proofDetails } = req.body;
     const { itemId } = req.params;
 
+    // Validate item ID
     if (!mongoose.isValidObjectId(itemId)) {
       return res.status(400).json({
         success: false,
@@ -17,6 +21,7 @@ const createClaim = async (req, res) => {
       });
     }
 
+    // Validate input
     if (!message?.trim() || !proofDetails?.trim()) {
       return res.status(400).json({
         success: false,
@@ -33,6 +38,7 @@ const createClaim = async (req, res) => {
       });
     }
 
+    // Only found items can be claimed
     if (item.type !== "found") {
       return res.status(400).json({
         success: false,
@@ -40,6 +46,7 @@ const createClaim = async (req, res) => {
       });
     }
 
+    // Check item availability
     if (item.status !== "active") {
       return res.status(400).json({
         success: false,
@@ -47,6 +54,7 @@ const createClaim = async (req, res) => {
       });
     }
 
+    // Prevent owner from claiming their own item
     if (item.postedBy.toString() === req.user._id.toString()) {
       return res.status(403).json({
         success: false,
@@ -54,6 +62,7 @@ const createClaim = async (req, res) => {
       });
     }
 
+    // Prevent duplicate claims
     const existingClaim = await Claim.findOne({
       item: itemId,
       claimedBy: req.user._id,
@@ -66,11 +75,22 @@ const createClaim = async (req, res) => {
       });
     }
 
+    // Create claim
     const claim = await Claim.create({
       item: itemId,
       claimedBy: req.user._id,
       message: message.trim(),
       proofDetails: proofDetails.trim(),
+    });
+
+    // Notify item owner
+    await Notification.create({
+      recipient: item.postedBy,
+      sender: req.user._id,
+      item: item._id,
+      claim: claim._id,
+      type: "claim_received",
+      message: `${req.user.name} submitted a claim for your found item: ${item.title}`,
     });
 
     const populatedClaim = await Claim.findById(claim._id)
@@ -100,7 +120,8 @@ const createClaim = async (req, res) => {
 };
 
 // @route GET /api/claims/my
-// Get claims submitted by the logged-in user
+// @desc Get claims submitted by logged-in user
+// @access Private
 const getMyClaims = async (req, res) => {
   try {
     const claims = await Claim.find({
@@ -125,7 +146,8 @@ const getMyClaims = async (req, res) => {
 };
 
 // @route GET /api/claims/received
-// Get claims on found items posted by the logged-in user
+// @desc Get claims received on user's found items
+// @access Private
 const getReceivedClaims = async (req, res) => {
   try {
     const myItems = await Item.find({
@@ -158,12 +180,14 @@ const getReceivedClaims = async (req, res) => {
 };
 
 // @route PUT /api/claims/:claimId
-// Approve or reject a claim
+// @desc Approve or reject a claim
+// @access Private
 const reviewClaim = async (req, res) => {
   try {
     const { status } = req.body;
     const { claimId } = req.params;
 
+    // Validate claim ID
     if (!mongoose.isValidObjectId(claimId)) {
       return res.status(400).json({
         success: false,
@@ -171,6 +195,7 @@ const reviewClaim = async (req, res) => {
       });
     }
 
+    // Validate requested status
     if (!["approved", "rejected"].includes(status)) {
       return res.status(400).json({
         success: false,
@@ -196,6 +221,7 @@ const reviewClaim = async (req, res) => {
       });
     }
 
+    // Only item owner can review claims
     if (item.postedBy.toString() !== req.user._id.toString()) {
       return res.status(403).json({
         success: false,
@@ -203,6 +229,7 @@ const reviewClaim = async (req, res) => {
       });
     }
 
+    // Prevent reviewing an already processed claim
     if (claim.status !== "pending") {
       return res.status(400).json({
         success: false,
@@ -211,11 +238,19 @@ const reviewClaim = async (req, res) => {
     }
 
     if (status === "approved") {
-      // Prevent approving another claim for an already claimed item.
+      // Atomically check that item is still active before claiming it
       const updatedItem = await Item.findOneAndUpdate(
-        { _id: item._id, status: "active" },
-        { $set: { status: "claimed" } },
-        { new: true, runValidators: true }
+        {
+          _id: item._id,
+          status: "active",
+        },
+        {
+          $set: { status: "claimed" },
+        },
+        {
+          new: true,
+          runValidators: true,
+        }
       );
 
       if (!updatedItem) {
@@ -228,20 +263,58 @@ const reviewClaim = async (req, res) => {
       claim.status = "approved";
       await claim.save();
 
-      // Reject other pending claims for this item.
-      await Claim.updateMany(
-        {
-          item: item._id,
-          _id: { $ne: claim._id },
-          status: "pending",
-        },
-        { $set: { status: "rejected" } }
-      );
+      // Find other pending claims for this item
+      const otherPendingClaims = await Claim.find({
+        item: item._id,
+        _id: { $ne: claim._id },
+        status: "pending",
+      });
+
+      // Reject other pending claims
+      if (otherPendingClaims.length > 0) {
+        await Claim.updateMany(
+          {
+            _id: {
+              $in: otherPendingClaims.map((c) => c._id),
+            },
+          },
+          {
+            $set: { status: "rejected" },
+          }
+        );
+
+        // Notify users whose claims were rejected
+        await Notification.insertMany(
+          otherPendingClaims.map((otherClaim) => ({
+            recipient: otherClaim.claimedBy,
+            sender: req.user._id,
+            item: item._id,
+            claim: otherClaim._id,
+            type: "claim_rejected",
+            message: `Your claim for "${item.title}" was rejected because another claim was approved.`,
+          }))
+        );
+      }
     } else {
+      // Reject the selected claim
       claim.status = "rejected";
       await claim.save();
     }
 
+    // Notify the claimant about the decision
+    await Notification.create({
+      recipient: claim.claimedBy,
+      sender: req.user._id,
+      item: item._id,
+      claim: claim._id,
+      type: status === "approved" ? "claim_approved" : "claim_rejected",
+      message:
+        status === "approved"
+          ? `Your claim for "${item.title}" has been approved.`
+          : `Your claim for "${item.title}" has been rejected.`,
+    });
+
+    // Return updated claim details
     const populatedClaim = await Claim.findById(claim._id)
       .populate("item")
       .populate("claimedBy", "name email profileImage");
