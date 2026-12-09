@@ -16,9 +16,12 @@ app.use(cookieParser());
 
 const authRoutes = require("./routes/authRoutes");
 const itemRoutes = require("./routes/itemRoutes");
+const claimRoutes = require("./routes/claimRoutes");
 
 app.use("/api/auth", authRoutes);
 app.use("/api/items", itemRoutes);
+app.use("/api/claims", claimRoutes);
+
 
 app.get("/", (req, res) => {
   res.status(200).json({
