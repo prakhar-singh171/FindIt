@@ -9,7 +9,7 @@ const fileFilter = (req, file, cb) => {
     "image/png",
     "image/webp",
   ];
-
+  
   if (allowedTypes.includes(file.mimetype)) {
     cb(null, true);
   } else {

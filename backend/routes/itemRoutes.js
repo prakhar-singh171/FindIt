@@ -22,10 +22,11 @@ router.get("/my", protect, getMyItems);
 
 router.post(
   "/",
-  protect,
   upload.single("image"),
+  protect,
   createItem
 );
+
 
 router.put(
   "/:id",
